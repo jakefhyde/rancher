@@ -60,6 +60,7 @@ import (
 	"github.com/rancher/rancher/pkg/utils"
 	"github.com/rancher/rancher/pkg/websocket"
 	"github.com/rancher/rancher/pkg/wrangler"
+	"github.com/rancher/rancher/pkg/writetrace"
 	aggregation2 "github.com/rancher/steve/pkg/aggregation"
 	steveauth "github.com/rancher/steve/pkg/auth"
 	steveserver "github.com/rancher/steve/pkg/server"
@@ -674,6 +675,8 @@ func newMCM(wrangler *wrangler.Context, opts *Options) wrangler.MultiClusterMana
 
 func setupAndValidationRESTConfig(ctx context.Context, restConfig *rest.Config) (*rest.Config, error) {
 	restConfig = steveserver.RestConfigDefaults(restConfig)
+	// A no-op unless CATTLE_DEV_WRITE_TRACE_FILE is set; see pkg/writetrace.
+	restConfig = writetrace.Wrap(restConfig)
 	return restConfig, k8scheck.Wait(ctx, *restConfig)
 }
 

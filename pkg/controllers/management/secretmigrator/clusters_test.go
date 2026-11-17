@@ -231,3 +231,53 @@ func TestSync(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Equal(t, got, testClusterCopy)
 }
+
+// TestMigrateServiceAccountSecretsStaleCluster reproduces the write loop on the local cluster: another
+// handler updates the cluster's status earlier in the same pass, so the copy this handler is given is
+// stale. The status update must be retried against the latest version, keep the other writer's
+// change, and succeed, rather than failing with a conflict on every pass.
+func TestMigrateServiceAccountSecretsStaleCluster(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	stored := &apimgmtv3.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "local", ResourceVersion: "1"}}
+	conflicts := 0
+
+	clusterClient := fake.NewMockNonNamespacedClientInterface[*apimgmtv3.Cluster, *apimgmtv3.ClusterList](ctrl)
+	clusterClient.EXPECT().UpdateStatus(gomock.Any()).DoAndReturn(
+		func(cluster *apimgmtv3.Cluster) (*apimgmtv3.Cluster, error) {
+			// Like the apiserver: an update from a stale resourceVersion is a conflict.
+			if cluster.ResourceVersion != stored.ResourceVersion {
+				conflicts++
+				return nil, apierror.NewConflict(schema.GroupResource{Group: "management.cattle.io", Resource: "clusters"},
+					cluster.Name, fmt.Errorf("the object has been modified"))
+			}
+			stored = cluster.DeepCopy()
+			rv, _ := strconv.Atoi(stored.ResourceVersion)
+			stored.ResourceVersion = strconv.Itoa(rv + 1)
+			return stored.DeepCopy(), nil
+		},
+	).AnyTimes()
+	clusterClient.EXPECT().Get("local", gomock.Any()).DoAndReturn(
+		func(string, metav1.GetOptions) (*apimgmtv3.Cluster, error) { return stored.DeepCopy(), nil },
+	).AnyTimes()
+	h := &handler{clusters: clusterClient, migrator: NewMigrator(&corefakes.SecretListerMock{}, &corefakes.SecretInterfaceMock{})}
+
+	stale := stored.DeepCopy()
+	// Another handler writes the cluster's status first.
+	other := stored.DeepCopy()
+	apimgmtv3.ClusterConditionProvisioned.True(other)
+	_, err := clusterClient.UpdateStatus(other)
+	assert.NoError(t, err)
+
+	got, err := h.migrateServiceAccountSecrets(stale)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, conflicts, "the first attempt, from the stale copy, should conflict once and then be retried")
+	assert.True(t, apimgmtv3.ClusterConditionServiceAccountSecretsMigrated.IsTrue(got))
+	assert.True(t, apimgmtv3.ClusterConditionServiceAccountSecretsMigrated.IsTrue(stored), "the condition should be persisted")
+	assert.True(t, apimgmtv3.ClusterConditionProvisioned.IsTrue(stored), "the other writer's change should be kept")
+
+	// Once migrated, a later pass writes nothing.
+	before := stored.ResourceVersion
+	_, err = h.migrateServiceAccountSecrets(got)
+	assert.NoError(t, err)
+	assert.Equal(t, before, stored.ResourceVersion)
+}

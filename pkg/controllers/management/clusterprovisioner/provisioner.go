@@ -395,6 +395,29 @@ func (p *Provisioner) Create(cluster *apimgmtv3.Cluster) (runtime.Object, error)
 }
 
 func (p *Provisioner) provision(cluster *apimgmtv3.Cluster) (*apimgmtv3.Cluster, error) {
+	if apimgmtv3.ClusterConditionProvisioned.IsTrue(cluster) && apimgmtv3.ClusterConditionPending.IsTrue(cluster) {
+		// Already provisioned. Don't go through Do: it sets the condition to Unknown before calling
+		// update, so update's "persist Provisioned/Pending" check always fires and rewrites status
+		// with a new lastUpdateTime. That write makes the lifecycle adapter's write-back of the
+		// object it started with conflict, so the created annotation is never stored and Create runs
+		// again on the next pass: a write loop of about one write per second (see
+		// docs/design/churnbench). On error, set the condition as Do would.
+		updated, err := p.update(cluster, true)
+		if updated == nil {
+			updated = cluster
+		}
+		if err != nil {
+			if _, ok := err.(*controller.ForgetError); ok {
+				if apimgmtv3.ClusterConditionProvisioned.GetMessage(updated) == "" {
+					apimgmtv3.ClusterConditionProvisioned.ReasonAndMessageFromError(updated, err)
+				}
+			} else {
+				apimgmtv3.ClusterConditionProvisioned.False(updated)
+				apimgmtv3.ClusterConditionProvisioned.ReasonAndMessageFromError(updated, err)
+			}
+		}
+		return updated, err
+	}
 	obj, err := apimgmtv3.ClusterConditionProvisioned.Do(cluster, func() (runtime.Object, error) {
 		return p.update(cluster, true)
 	})

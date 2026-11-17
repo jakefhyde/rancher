@@ -14,10 +14,12 @@ import (
 	apimgmtv3 "github.com/rancher/rancher/pkg/apis/management.cattle.io/v3"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/util/retry"
 )
 
 const (
@@ -175,48 +177,84 @@ func (m *Migrator) CreateOrUpdateServiceAccountTokenSecret(secretName string, cr
 	return m.createOrUpdateSecretForCredential(secretName, SecretNamespace, credential, nil, owner, "cluster", "serviceaccounttoken")
 }
 
+// migrateServiceAccountSecrets moves a cluster's service account token out of its status and into
+// a Secret, then records that in status: the Secret's name, and the ServiceAccountSecretsMigrated
+// condition (True, or False with the error if the move failed).
+//
+// The status update is retried against the latest version of the cluster on a conflict. The
+// cluster this handler is given is often stale: other handlers on the same controller write the
+// cluster's status earlier in the same pass. Without the retry the update fails every pass, and the
+// returned conflict requeues the cluster for every handler again, which keeps those writes coming.
+// That loop never ends on its own (see docs/design/churnbench).
 func (h *handler) migrateServiceAccountSecrets(cluster *apimgmtv3.Cluster) (*apimgmtv3.Cluster, error) {
-	if apimgmtv3.ClusterConditionServiceAccountSecretsMigrated.IsTrue(cluster) {
+	migrated := apimgmtv3.ClusterConditionServiceAccountSecretsMigrated
+	if migrated.IsTrue(cluster) {
 		return cluster, nil
 	}
-	clusterCopy := cluster.DeepCopy()
-	obj, doErr := apimgmtv3.ClusterConditionServiceAccountSecretsMigrated.DoUntilTrue(clusterCopy, func() (runtime.Object, error) {
-		// serviceAccountToken
-		if clusterCopy.Status.ServiceAccountTokenSecret == "" {
-			logrus.Tracef("[secretmigrator] migrating service account token secret for cluster %s", clusterCopy.Name)
-			saSecret, err := h.migrator.CreateOrUpdateServiceAccountTokenSecret(clusterCopy.Status.ServiceAccountTokenSecret, clusterCopy.Status.ServiceAccountToken, clusterCopy)
-			if err != nil {
-				logrus.Errorf("[secretmigrator] failed to migrate service account token secret for cluster %s, will retry: %v", clusterCopy.Name, err)
-				return cluster, err
-			}
-			if saSecret != nil {
-				logrus.Tracef("[secretmigrator] service account token secret found for cluster %s", clusterCopy.Name)
-				clusterCopy.Status.ServiceAccountTokenSecret = saSecret.Name
-				clusterCopy.Status.ServiceAccountToken = ""
-				// Use UpdateStatus since we're only changing status fields
-				updatedCluster, err := h.clusters.UpdateStatus(clusterCopy)
-				if err != nil {
-					logrus.Errorf("[secretmigrator] failed to migrate service account token secret for cluster %s, will retry: %v", cluster.Name, err)
-					deleteErr := h.migrator.secrets.DeleteNamespaced(SecretNamespace, saSecret.Name, &metav1.DeleteOptions{})
-					if deleteErr != nil {
-						logrus.Errorf("[secretmigrator] encountered error while handling migration error: %v", deleteErr)
-					}
-					return cluster, err
-				}
-				clusterCopy = updatedCluster
-				cluster = clusterCopy
-			}
+
+	var saSecret *corev1.Secret
+	var migrateErr error
+	if cluster.Status.ServiceAccountTokenSecret == "" {
+		logrus.Tracef("[secretmigrator] migrating service account token secret for cluster %s", cluster.Name)
+		saSecret, migrateErr = h.migrator.CreateOrUpdateServiceAccountTokenSecret(cluster.Status.ServiceAccountTokenSecret, cluster.Status.ServiceAccountToken, cluster)
+		if migrateErr != nil {
+			logrus.Errorf("[secretmigrator] failed to migrate service account token secret for cluster %s, will retry: %v", cluster.Name, migrateErr)
 		}
-		return clusterCopy, nil
+	}
+
+	current := cluster
+	var updated *apimgmtv3.Cluster
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		desired := current.DeepCopy()
+		if migrated.IsTrue(desired) {
+			// Finished by another writer in the meantime.
+			updated = desired
+			return nil
+		}
+		if saSecret != nil && desired.Status.ServiceAccountTokenSecret == "" {
+			desired.Status.ServiceAccountTokenSecret = saSecret.Name
+			desired.Status.ServiceAccountToken = ""
+		}
+		if migrateErr != nil {
+			migrated.False(desired)
+			migrated.ReasonAndMessageFromError(desired, migrateErr)
+		} else {
+			migrated.True(desired)
+			migrated.Reason(desired, "")
+			migrated.Message(desired, "")
+		}
+		if equality.Semantic.DeepEqual(desired.Status, current.Status) {
+			updated = current
+			return nil
+		}
+		var err error
+		updated, err = h.clusters.UpdateStatus(desired)
+		if apierrors.IsConflict(err) {
+			latest, getErr := h.clusters.Get(cluster.Name, metav1.GetOptions{})
+			if getErr != nil {
+				return getErr
+			}
+			current = latest
+		}
+		return err
 	})
-	logrus.Tracef("[secretmigrator] setting cluster condition [%s] and updating cluster [%s]", apimgmtv3.ClusterConditionServiceAccountSecretsMigrated, clusterCopy.Name)
-	// this is done for safety, but obj should never be nil as long as the object passed into DoUntilTrue() is not nil
-	clusterCopy, _ = obj.(*apimgmtv3.Cluster)
-	// Use UpdateStatus since DoUntilTrue sets a condition (status field)
-	updatedCluster, err := h.clusters.UpdateStatus(clusterCopy)
 	if err != nil {
+		logrus.Errorf("[secretmigrator] failed to record service account token secret migration for cluster %s, will retry: %v", cluster.Name, err)
+		h.deleteUnusedSecret(saSecret)
 		return cluster, err
 	}
-	cluster = updatedCluster.DeepCopy()
-	return cluster, doErr
+	if saSecret != nil && updated.Status.ServiceAccountTokenSecret != saSecret.Name {
+		// Another writer migrated the token to a different Secret first; this one is unused.
+		h.deleteUnusedSecret(saSecret)
+	}
+	return updated.DeepCopy(), migrateErr
+}
+
+func (h *handler) deleteUnusedSecret(secret *corev1.Secret) {
+	if secret == nil {
+		return
+	}
+	if err := h.migrator.secrets.DeleteNamespaced(SecretNamespace, secret.Name, &metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		logrus.Errorf("[secretmigrator] encountered error while cleaning up unused secret %s/%s: %v", SecretNamespace, secret.Name, err)
+	}
 }
